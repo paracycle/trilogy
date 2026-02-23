@@ -1,160 +1,258 @@
 #!/usr/bin/env ruby
+# frozen_string_literal: true
 
-require "rubygems" if !defined?(Gem)
-require "bundler/setup"
+# Benchmark comparing the released C-extension trilogy gem against the local
+# pure-Ruby implementation.  Both variants are loaded in the same process
+# (C ext as CExtTrilogy, pure Ruby as RubyTrilogy) so benchmark-ips can
+# compare them head-to-head with proper statistical analysis.
+#
+# Usage:
+#   ruby --yjit script/benchmark
+#
+# Environment variables:
+#   MYSQL_USER  - default "root"
+#   MYSQL_PASS  - default nil
+#   MYSQL_SOCK  - default "/tmp/mysql.sock"
 
+require "bigdecimal"
 require "benchmark/ips"
+
+# ---------------------------------------------------------------------------
+# Load both implementations into the same process
+# ---------------------------------------------------------------------------
+
+# 1) Load the C extension gem
+gem "trilogy", "~> 2.10"
 require "trilogy"
-require "mysql2"
+CExtTrilogy = Trilogy
+Object.send(:remove_const, :Trilogy)
 
-DEFAULT_USER = ENV["MYSQL_USER"] || "root"
-DEFAULT_PASS = ENV["MYSQL_PASS"]
-DEFAULT_SOCK = ENV["MYSQL_SOCK"] || "/tmp/mysql.sock"
+# 2) Clear loaded features so the pure Ruby files can be required fresh
+$LOADED_FEATURES.reject! { |f| f.include?("trilogy") }
 
-connect_options = {
-  path:     DEFAULT_SOCK, # for trilogy
-  socket:   DEFAULT_SOCK, # for mysql2
-  username: DEFAULT_USER,
-  password: DEFAULT_PASS
-}
+# 3) Load the pure Ruby implementation from local source
+script_dir = File.expand_path("..", __dir__)
+$LOAD_PATH.unshift(File.join(script_dir, "lib"))
+require "trilogy"
+RubyTrilogy = Trilogy
 
+# ---------------------------------------------------------------------------
+# Connection helpers
+# ---------------------------------------------------------------------------
+
+SOCK = ENV["MYSQL_SOCK"] || "/tmp/mysql.sock"
+USER = ENV["MYSQL_USER"] || "root"
+PASS = ENV["MYSQL_PASS"]
+CONNECT = { path: SOCK, username: USER, password: PASS, database: "test" }
+
+def new_c_client  = CExtTrilogy.new(CONNECT)
+def new_rb_client = RubyTrilogy.new(CONNECT)
+
+# ---------------------------------------------------------------------------
+# Setup: create bench_test table
+# ---------------------------------------------------------------------------
+
+setup_client = new_c_client
+setup_client.query("DROP TABLE IF EXISTS bench_test")
+setup_client.query(<<~SQL)
+  CREATE TABLE bench_test (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    name VARCHAR(100),
+    val INT,
+    created_at DATETIME
+  )
+SQL
+(0...1000).each_slice(100) do |batch|
+  values = batch.map { |i| "('row_#{i}', #{i * 10}, NOW())" }.join(",")
+  setup_client.query("INSERT INTO bench_test (name, val, created_at) VALUES #{values}")
+end
+setup_client.close
+
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
+
+puts "=" * 68
+puts "  Trilogy Benchmark: C extension (released) vs Pure Ruby (local)"
+puts "  Ruby #{RUBY_VERSION}  #{RUBY_PLATFORM}  YJIT: #{defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled? ? 'enabled' : 'disabled'}"
+puts "=" * 68
+puts
+
+# --- connect / close ---
+# Measure connect+close with manual timing to avoid FD exhaustion.
+# benchmark-ips accumulates iterations faster than GC can reclaim sockets.
+puts "--- connect / close ---"
+n_connect = 500
+[["C ext", method(:new_c_client)], ["Pure Ruby", method(:new_rb_client)]].each do |label, factory|
+  GC.start
+  # warmup
+  20.times { c = factory.call; c.close }
+  GC.start
+  t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  n_connect.times { c = factory.call; c.close }
+  elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+  GC.start
+  printf "  %-12s %8.1f i/s  (%6.3f ms/i)\n", label, n_connect / elapsed, elapsed / n_connect * 1000
+end
+puts
+
+# --- escape ---
+puts "--- escape ---"
+c_client = new_c_client
+r_client = new_rb_client
+str = "abc'def\"ghi\0jkl%mno"
 Benchmark.ips do |x|
-  x.report "trilogy connect/close" do
-    client = Trilogy.new(connect_options)
-    client.close
-  end
-
-  x.report "mysql2 connect/close" do
-    client = Mysql2::Client.new(connect_options)
-    client.close
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.escape(str) }
+  x.report("Pure Ruby") { r_client.escape(str) }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-trilogy_client = Trilogy.new(connect_options)
-mysql2_client = Mysql2::Client.new(connect_options)
-
-ESCAPE_STR = "abc\\'def\\\"ghi\\0jkl%mno"
-
+# --- ping ---
+puts "--- ping ---"
+c_client = new_c_client
+r_client = new_rb_client
 Benchmark.ips do |x|
-  x.report "trilogy escape" do
-    trilogy_client.escape ESCAPE_STR
-  end
-
-  x.report "mysql2 escape" do
-    mysql2_client.escape ESCAPE_STR
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.ping }
+  x.report("Pure Ruby") { r_client.ping }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
+# --- change_db ---
+puts "--- change_db ---"
+c_client = new_c_client
+r_client = new_rb_client
 Benchmark.ips do |x|
-  x.report "trilogy ping" do
-    trilogy_client.ping
-  end
-
-  x.report "mysql2 ping" do
-    mysql2_client.ping
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.change_db("test") }
+  x.report("Pure Ruby") { r_client.change_db("test") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-TEST_DB = "test"
-
+# --- SELECT 1 (cast) ---
+puts "--- SELECT 1 (cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
 Benchmark.ips do |x|
-  x.report "trilogy change_db" do
-    trilogy_client.change_db TEST_DB
-  end
-
-  x.report "mysql2 change_db" do
-    mysql2_client.select_db TEST_DB
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT 1") }
+  x.report("Pure Ruby") { r_client.query("SELECT 1") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-QUERY = "SELECT 1"
-
+# --- SELECT 1 (no cast) ---
+puts "--- SELECT 1 (no cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
+c_client.query_flags &= ~CExtTrilogy::QUERY_FLAGS_CAST
+r_client.query_flags &= ~RubyTrilogy::QUERY_FLAGS_CAST
 Benchmark.ips do |x|
-  x.report "trilogy query" do
-    trilogy_client.query QUERY
-  end
-
-  x.report "trilogy query (no-casting)" do
-    trilogy_client.query_flags &= ~Trilogy::QUERY_FLAGS_CAST
-    result = trilogy_client.query QUERY
-    result.to_a
-  end
-
-  x.report "mysql2 query" do
-    result = mysql2_client.query QUERY
-    result.to_a
-  end
-
-  x.report "mysql2 query (no-casting)" do
-    result = mysql2_client.query QUERY, cast: false
-    result.to_a
-  end
-
-  x.report "mysql2 query (stream)" do
-    result = mysql2_client.query QUERY, stream: true, cache_rows: false
-    result.to_a
-  end
-
-  x.report "mysql2 query (stream + no-casting)" do
-    result = mysql2_client.query QUERY, stream: true, cache_rows: false
-    result.to_a
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT 1") }
+  x.report("Pure Ruby") { r_client.query("SELECT 1") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-# affect some rows
-trilogy_client.query("INSERT INTO trilogy_test (varchar_test) VALUES ('a')")
-mysql2_client.query("INSERT INTO trilogy_test (varchar_test) VALUES ('a')")
-
+# --- 100 rows (cast) ---
+puts "--- 100 rows (cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
 Benchmark.ips do |x|
-  x.report "trilogy affected_rows" do
-    trilogy_client.affected_rows
-  end
-
-  x.report "mysql2 affected_rows" do
-    mysql2_client.affected_rows
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test LIMIT 100") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test LIMIT 100") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-# reset warning count
-trilogy_client.query("SELECT 1")
-mysql2_client.query("SELECT 1").to_a
-
+# --- 100 rows (no cast) ---
+puts "--- 100 rows (no cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
+c_client.query_flags &= ~CExtTrilogy::QUERY_FLAGS_CAST
+r_client.query_flags &= ~RubyTrilogy::QUERY_FLAGS_CAST
 Benchmark.ips do |x|
-  x.report "trilogy warning_count" do
-    trilogy_client.warning_count
-  end
-
-  x.report "mysql2 warning_count" do
-    mysql2_client.warning_count
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test LIMIT 100") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test LIMIT 100") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
 
-# setup an insert id
-trilogy_client.query("INSERT INTO trilogy_test (varchar_test) VALUES ('a')")
-mysql2_client.query("INSERT INTO trilogy_test (varchar_test) VALUES ('a')")
-
+# --- 1000 rows (cast) ---
+puts "--- 1000 rows (cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
 Benchmark.ips do |x|
-  x.report "trilogy last_insert_id" do
-    trilogy_client.last_insert_id
-  end
-
-  x.report "mysql2 last_insert_id" do
-    mysql2_client.last_id
-  end
-
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test") }
   x.compare!
 end
+c_client.close; r_client.close
+puts
+
+# --- 1000 rows (no cast) ---
+puts "--- 1000 rows (no cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
+c_client.query_flags &= ~CExtTrilogy::QUERY_FLAGS_CAST
+r_client.query_flags &= ~RubyTrilogy::QUERY_FLAGS_CAST
+Benchmark.ips do |x|
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test") }
+  x.compare!
+end
+c_client.close; r_client.close
+puts
+
+# --- 1000 rows flatten (cast) ---
+puts "--- 1000 rows flatten (cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
+c_client.query_flags |= CExtTrilogy::QUERY_FLAGS_FLATTEN_ROWS
+r_client.query_flags |= RubyTrilogy::QUERY_FLAGS_FLATTEN_ROWS
+Benchmark.ips do |x|
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test") }
+  x.compare!
+end
+c_client.close; r_client.close
+puts
+
+# --- 1000 rows flatten (no cast) ---
+puts "--- 1000 rows flatten (no cast) ---"
+c_client = new_c_client
+r_client = new_rb_client
+c_client.query_flags |= CExtTrilogy::QUERY_FLAGS_FLATTEN_ROWS
+c_client.query_flags &= ~CExtTrilogy::QUERY_FLAGS_CAST
+r_client.query_flags |= RubyTrilogy::QUERY_FLAGS_FLATTEN_ROWS
+r_client.query_flags &= ~RubyTrilogy::QUERY_FLAGS_CAST
+Benchmark.ips do |x|
+  x.time = 5; x.warmup = 2
+  x.report("C ext")     { c_client.query("SELECT * FROM bench_test") }
+  x.report("Pure Ruby") { r_client.query("SELECT * FROM bench_test") }
+  x.compare!
+end
+c_client.close; r_client.close
+puts
+
+# --- cleanup ---
+cleanup = new_c_client
+cleanup.query("DROP TABLE IF EXISTS bench_test")
+cleanup.close

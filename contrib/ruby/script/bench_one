@@ -1,0 +1,124 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Single-benchmark script for use with hyperfine.
+#
+# Usage:
+#   BENCH=escape MODE=released ruby --yjit script/bench_one
+#   BENCH=escape MODE=local    ruby --yjit script/bench_one
+#
+# MODE=released  -> uses the installed trilogy gem (C extension)
+# MODE=local     -> uses the local source (pure Ruby)
+#
+# BENCH can be one of:
+#   connect, escape, ping, change_db,
+#   select1_cast, select1_nocast,
+#   100rows_cast, 100rows_nocast,
+#   1000rows_cast, 1000rows_nocast,
+#   1000rows_flatten_cast, 1000rows_flatten_nocast
+
+require "bundler/inline"
+
+script_dir = File.expand_path("..", __dir__)
+mode = ENV.fetch("MODE", "local")
+
+gemfile(false) do
+  source "https://rubygems.org"
+  gem "bigdecimal"
+  if mode == "released"
+    gem "trilogy", "~> 2.10"
+  else
+    gem "trilogy", path: script_dir
+  end
+end
+
+require "trilogy"
+
+SOCK = ENV["MYSQL_SOCK"] || "/tmp/mysql.sock"
+USER = ENV["MYSQL_USER"] || "root"
+PASS = ENV["MYSQL_PASS"]
+CONNECT = { path: SOCK, username: USER, password: PASS, database: "test" }
+
+def new_client
+  Trilogy.new(CONNECT)
+end
+
+bench = ENV.fetch("BENCH", "escape")
+
+case bench
+when "connect"
+  1000.times { c = new_client; c.close }
+
+when "escape"
+  client = new_client
+  str = "abc'def\"ghi\0jkl%mno"
+  200_000.times { client.escape(str) }
+  client.close
+
+when "ping"
+  client = new_client
+  2000.times { client.ping }
+  client.close
+
+when "change_db"
+  client = new_client
+  2000.times { client.change_db("test") }
+  client.close
+
+when "select1_cast"
+  client = new_client
+  2000.times { client.query("SELECT 1") }
+  client.close
+
+when "select1_nocast"
+  client = new_client
+  client.query_flags &= ~Trilogy::QUERY_FLAGS_CAST
+  2000.times { client.query("SELECT 1") }
+  client.close
+
+when "100rows_cast", "100rows_nocast",
+     "1000rows_cast", "1000rows_nocast",
+     "1000rows_flatten_cast", "1000rows_flatten_nocast"
+
+  client = new_client
+  client.query("DROP TABLE IF EXISTS bench_test")
+  client.query(<<~SQL)
+    CREATE TABLE bench_test (
+      id INT AUTO_INCREMENT PRIMARY KEY,
+      name VARCHAR(100),
+      val INT,
+      created_at DATETIME
+    )
+  SQL
+  (0...1000).each_slice(100) do |batch|
+    values = batch.map { |i| "('row_#{i}', #{i * 10}, NOW())" }.join(",")
+    client.query("INSERT INTO bench_test (name, val, created_at) VALUES #{values}")
+  end
+
+  case bench
+  when "100rows_cast"
+    1000.times { client.query("SELECT * FROM bench_test LIMIT 100") }
+  when "100rows_nocast"
+    client.query_flags &= ~Trilogy::QUERY_FLAGS_CAST
+    1000.times { client.query("SELECT * FROM bench_test LIMIT 100") }
+  when "1000rows_cast"
+    500.times { client.query("SELECT * FROM bench_test") }
+  when "1000rows_nocast"
+    client.query_flags &= ~Trilogy::QUERY_FLAGS_CAST
+    500.times { client.query("SELECT * FROM bench_test") }
+  when "1000rows_flatten_cast"
+    client.query_flags |= Trilogy::QUERY_FLAGS_FLATTEN_ROWS
+    500.times { client.query("SELECT * FROM bench_test") }
+  when "1000rows_flatten_nocast"
+    client.query_flags |= Trilogy::QUERY_FLAGS_FLATTEN_ROWS
+    client.query_flags &= ~Trilogy::QUERY_FLAGS_CAST
+    500.times { client.query("SELECT * FROM bench_test") }
+  end
+
+  client.query("DROP TABLE IF EXISTS bench_test")
+  client.close
+
+else
+  $stderr.puts "Unknown BENCH=#{bench}"
+  exit 1
+end

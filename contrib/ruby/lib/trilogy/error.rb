@@ -16,15 +16,15 @@ class Trilogy
     ERRORS = {}
 
     Errno.constants
-      .map { |c| Errno.const_get(c) }.uniq
-      .select { |c| c.is_a?(Class) && c < SystemCallError }
-      .each do |c|
-        errno_name = c.to_s.split('::').last
-        ERRORS[c::Errno] = const_set(errno_name, Class.new(c) {
-          include Trilogy::ConnectionError
-          singleton_class.define_method(:===, Module.instance_method(:===))
-        })
-      end
+         .map { |c| Errno.const_get(c) }.uniq
+         .select { |c| c.is_a?(Class) && c < SystemCallError }
+         .each do |c|
+           errno_name = c.to_s.split('::').last
+           ERRORS[c::Errno] = const_set(errno_name, Class.new(c) do
+             include ConnectionError
+             singleton_class.define_method(:===, Module.instance_method(:===))
+           end)
+    end
 
     ERRORS.freeze
 
@@ -55,7 +55,7 @@ class Trilogy
   end
 
   class SynchronizationError < BaseError
-    def initialize(message = "This connection is already in use by another thread or fiber")
+    def initialize(message = 'This connection is already in use by another thread or fiber')
       super
     end
   end
@@ -99,7 +99,7 @@ class Trilogy
       1159 => BaseConnectionError, # ER_NET_READ_INTERRUPTED
       1160 => BaseConnectionError, # ER_NET_ERROR_ON_WRITE
       1161 => BaseConnectionError, # ER_NET_WRITE_INTERRUPTED
-      1927 => BaseConnectionError, # ER_CONNECTION_KILLED
+      1927 => BaseConnectionError # ER_CONNECTION_KILLED
     }
     class << self
       def from_code(message, code)
@@ -124,6 +124,6 @@ class Trilogy
 
   # Occurs when the server request an auth switch to an incompatible
   # authentication plugin
-  class AuthPluginError < Trilogy::BaseConnectionError
+  class AuthPluginError < BaseConnectionError
   end
 end
